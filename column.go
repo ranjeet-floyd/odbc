@@ -118,18 +118,13 @@ func NewColumn(h api.SQLHSTMT, idx int) (Column, error) {
 			var v api.SQL_TIMESTAMP_STRUCT
 			return NewBindableColumn(b, api.SQL_C_TYPE_TIMESTAMP, int(unsafe.Sizeof(v))), nil
 		default:
-			// Other fixed UDTs → read as string via SQL_C_CHAR.
-			if size == 0 {
-				size = 256 // reasonable default for opaque types
-			}
-			return NewVariableWidthColumn(b, api.SQL_C_CHAR, size)
+			// Other fixed UDTs → stream via SQLGetData to avoid silent
+			// truncation on large opaque types.
+			return NewVariableWidthColumn(b, api.SQL_C_CHAR, 0)
 		}
 	case api.SQL_INFX_UDT_VARYING:
-		// Informix INTERVAL types → read as string.
-		if size == 0 {
-			size = 64
-		}
-		return NewVariableWidthColumn(b, api.SQL_C_CHAR, size)
+		// Informix INTERVAL types → stream as string.
+		return NewVariableWidthColumn(b, api.SQL_C_CHAR, 0)
 	case api.SQL_INFX_UDT_BLOB:
 		// Informix BLOB → binary large object, streamed via SQLGetData.
 		return NewVariableWidthColumn(b, api.SQL_C_BINARY, 0)
@@ -308,21 +303,18 @@ func (c *BindableColumn) Value(h api.SQLHSTMT, idx int) (driver.Value, error) {
 		}
 	}
 	if c.Len.IsNull() {
-		// is NULL
 		return nil, nil
 	}
-	if !c.IsVariableWidth && int(c.Len) != c.Size {
+	n := int(c.Len)
+	if !c.IsVariableWidth && n != c.Size {
 		// Some vendor ODBC drivers (notably Informix CSDK) return a
 		// different byte count than the expected fixed-column size.
-		// If the returned length fits within the buffer, proceed
-		// with the actual length rather than panicking.
-		if int(c.Len) > len(c.Buffer) {
-			return nil, fmt.Errorf("column #%d: returned length %d exceeds buffer size %d", idx, c.Len, len(c.Buffer))
+		// If the returned length exceeds the buffer, that's an error.
+		if n > len(c.Buffer) {
+			return nil, fmt.Errorf("column #%d: returned length %d exceeds buffer size %d", idx, n, len(c.Buffer))
 		}
-		// Clamp to actual returned length.
-		return c.BaseColumn.Value(c.Buffer[:c.Len])
 	}
-	return c.BaseColumn.Value(c.Buffer[:c.Len])
+	return c.BaseColumn.Value(c.Buffer[:n])
 }
 
 // NonBindableColumn provide access to columns, that can't be bound.

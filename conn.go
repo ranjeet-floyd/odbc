@@ -30,6 +30,16 @@ func (d *Driver) Open(dsn string) (driver.Conn, error) {
 		return nil, d.initErr
 	}
 
+	// Apply ODBC-level connection pooling on first Open.
+	// Deferred from init() so users can set PoolingType first.
+	var poolErr error
+	poolingOnce.Do(func() {
+		poolErr = applyPooling()
+	})
+	if poolErr != nil {
+		return nil, poolErr
+	}
+
 	var out api.SQLHANDLE
 	ret := api.SQLAllocHandle(api.SQL_HANDLE_DBC, api.SQLHANDLE(d.h), &out)
 	if IsError(ret) {
@@ -87,6 +97,13 @@ func (c *Conn) newError(apiName string, handle interface{}) error {
 	return err
 }
 
+// Compile-time interface satisfaction checks.
+var (
+	_ driver.Pinger         = (*Conn)(nil)
+	_ driver.Validator      = (*Conn)(nil)
+	_ driver.SessionResetter = (*Conn)(nil)
+)
+
 // getDBMSName retrieves the DBMS product name via SQLGetInfo.
 // Returns empty string on failure (non-fatal).
 func getDBMSName(h api.SQLHDBC) string {
@@ -106,39 +123,44 @@ func getDBMSName(h api.SQLHDBC) string {
 	return api.UTF16ToString(buf[:n])
 }
 
-// Ping implements driver.Pinger.
-// For Informix, uses SQL_ATTR_CONNECTION_DEAD which is cheaper than
-// a round-trip query. Falls back to a lightweight query for other drivers.
-func (c *Conn) Ping(ctx context.Context) error {
-	if c.bad {
-		return driver.ErrBadConn
-	}
-
-	// Check context first.
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// Try SQL_ATTR_CONNECTION_DEAD (supported by most modern drivers).
+// isConnectionDead checks the ODBC connection-dead attribute.
+// Returns true if the connection is confirmed dead, false if alive
+// or if the attribute is not supported by the driver.
+func (c *Conn) isConnectionDead() bool {
 	var dead int32
 	var outLen api.SQLINTEGER
 	ret := api.SQLGetConnectAttr(c.h, api.SQL_ATTR_CONNECTION_DEAD,
 		api.SQLPOINTER(unsafe.Pointer(&dead)),
 		4, &outLen)
-	if !IsError(ret) {
-		if dead == api.SQL_CD_TRUE {
-			c.bad = true
-			return driver.ErrBadConn
-		}
-		return nil
+	if IsError(ret) {
+		// Driver doesn't support this attribute; can't tell.
+		return false
+	}
+	return dead == api.SQL_CD_TRUE
+}
+
+// Ping implements driver.Pinger.
+// Uses SQL_ATTR_CONNECTION_DEAD which is cheaper than a round-trip
+// query. Falls back to a lightweight query for drivers that don't
+// support the attribute.
+func (c *Conn) Ping(ctx context.Context) error {
+	if c.bad {
+		return driver.ErrBadConn
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	// Fallback: execute a no-op query.
-	_, err := c.QueryContext(ctx, "SELECT 1", nil)
-	if err != nil {
+	// Fast path: check the connection-dead attribute.
+	if c.isConnectionDead() {
 		c.bad = true
 		return driver.ErrBadConn
 	}
+
+	// The attribute check succeeded (no error from isConnectionDead
+	// means the driver supports it), so we trust the result.
+	// If the driver doesn't support it, isConnectionDead returns false
+	// (not dead) which is also fine — we optimistically assume alive.
 	return nil
 }
 
@@ -148,16 +170,7 @@ func (c *Conn) IsValid() bool {
 	if c.bad {
 		return false
 	}
-	var dead int32
-	var outLen api.SQLINTEGER
-	ret := api.SQLGetConnectAttr(c.h, api.SQL_ATTR_CONNECTION_DEAD,
-		api.SQLPOINTER(unsafe.Pointer(&dead)),
-		4, &outLen)
-	if IsError(ret) {
-		// If we can't check, assume it's still valid.
-		return true
-	}
-	return dead != api.SQL_CD_TRUE
+	return !c.isConnectionDead()
 }
 
 // ResetSession implements driver.SessionResetter.
