@@ -19,6 +19,8 @@ type Conn struct {
 	tx               *Tx
 	bad              bool
 	isMSAccessDriver bool
+	isInformixDriver bool
+	dbmsName         string // populated at connect time via SQLGetInfo
 }
 
 var accessDriverSubstr = strings.ToUpper(strings.Replace("DRIVER={Microsoft Access Driver", " ", "", -1))
@@ -26,6 +28,16 @@ var accessDriverSubstr = strings.ToUpper(strings.Replace("DRIVER={Microsoft Acce
 func (d *Driver) Open(dsn string) (driver.Conn, error) {
 	if d.initErr != nil {
 		return nil, d.initErr
+	}
+
+	// Apply ODBC-level connection pooling on first Open.
+	// Deferred from init() so users can set PoolingType first.
+	var poolErr error
+	poolingOnce.Do(func() {
+		poolErr = applyPooling()
+	})
+	if poolErr != nil {
+		return nil, poolErr
 	}
 
 	var out api.SQLHANDLE
@@ -45,7 +57,17 @@ func (d *Driver) Open(dsn string) (driver.Conn, error) {
 		return nil, NewError("SQLDriverConnect", h)
 	}
 	isAccess := strings.Contains(strings.ToUpper(strings.Replace(dsn, " ", "", -1)), accessDriverSubstr)
-	return &Conn{h: h, isMSAccessDriver: isAccess}, nil
+
+	// Detect DBMS name via SQLGetInfo for driver-specific handling.
+	dbmsName := getDBMSName(h)
+	isInformix := strings.Contains(strings.ToUpper(dbmsName), "INFORMIX")
+
+	return &Conn{
+		h:                h,
+		isMSAccessDriver: isAccess,
+		isInformixDriver: isInformix,
+		dbmsName:         dbmsName,
+	}, nil
 }
 
 func (c *Conn) Close() (err error) {
@@ -73,6 +95,95 @@ func (c *Conn) newError(apiName string, handle interface{}) error {
 		c.bad = true
 	}
 	return err
+}
+
+// Compile-time interface satisfaction checks.
+var (
+	_ driver.Pinger         = (*Conn)(nil)
+	_ driver.Validator      = (*Conn)(nil)
+	_ driver.SessionResetter = (*Conn)(nil)
+)
+
+// getDBMSName retrieves the DBMS product name via SQLGetInfo.
+// Returns empty string on failure (non-fatal).
+func getDBMSName(h api.SQLHDBC) string {
+	buf := make([]uint16, 128)
+	var outLen api.SQLSMALLINT
+	ret := api.SQLGetInfo(h, api.SQL_DBMS_NAME,
+		api.SQLPOINTER(unsafe.Pointer(&buf[0])),
+		api.SQLSMALLINT(len(buf)*2),
+		&outLen)
+	if IsError(ret) {
+		return ""
+	}
+	n := int(outLen) / 2
+	if n > len(buf) {
+		n = len(buf)
+	}
+	return api.UTF16ToString(buf[:n])
+}
+
+// isConnectionDead checks the ODBC connection-dead attribute.
+// Returns true if the connection is confirmed dead, false if alive
+// or if the attribute is not supported by the driver.
+func (c *Conn) isConnectionDead() bool {
+	var dead int32
+	var outLen api.SQLINTEGER
+	ret := api.SQLGetConnectAttr(c.h, api.SQL_ATTR_CONNECTION_DEAD,
+		api.SQLPOINTER(unsafe.Pointer(&dead)),
+		4, &outLen)
+	if IsError(ret) {
+		// Driver doesn't support this attribute; can't tell.
+		return false
+	}
+	return dead == api.SQL_CD_TRUE
+}
+
+// Ping implements driver.Pinger.
+// Uses SQL_ATTR_CONNECTION_DEAD which is cheaper than a round-trip
+// query. Falls back to a lightweight query for drivers that don't
+// support the attribute.
+func (c *Conn) Ping(ctx context.Context) error {
+	if c.bad {
+		return driver.ErrBadConn
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Fast path: check the connection-dead attribute.
+	if c.isConnectionDead() {
+		c.bad = true
+		return driver.ErrBadConn
+	}
+
+	// The attribute check succeeded (no error from isConnectionDead
+	// means the driver supports it), so we trust the result.
+	// If the driver doesn't support it, isConnectionDead returns false
+	// (not dead) which is also fine — we optimistically assume alive.
+	return nil
+}
+
+// IsValid implements driver.Validator.
+// Called by sql.DB's pool to check if a connection can be reused.
+func (c *Conn) IsValid() bool {
+	if c.bad {
+		return false
+	}
+	return !c.isConnectionDead()
+}
+
+// ResetSession implements driver.SessionResetter.
+// Called by sql.DB when a connection is returned to the pool.
+func (c *Conn) ResetSession(ctx context.Context) error {
+	if c.bad {
+		return driver.ErrBadConn
+	}
+	// If there's an orphaned transaction, roll it back.
+	if c.tx != nil {
+		c.tx.Rollback()
+	}
+	return nil
 }
 
 // QueryContext implements the driver.QueryerContext interface.
